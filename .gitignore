@@ -1,0 +1,17 @@
+# Build output
+bin/
+obj/
+release/
+
+# Unity generated — only Assets/ and ProjectSettings/ are worth keeping
+unity/Library/
+unity/Temp/
+unity/Logs/
+unity/obj/
+unity/UserSettings/
+unity/Build/
+unity/*.csproj
+unity/*.sln
+
+# Runtime diagnostic written next to the DLL
+shader-probe.txt

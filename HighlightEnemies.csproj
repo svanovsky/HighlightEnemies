@@ -1,0 +1,76 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net472</TargetFramework>
+    <AssemblyName>HighlightEnemies</AssemblyName>
+    <RootNamespace>HighlightEnemies</RootNamespace>
+    <LangVersion>latest</LangVersion>
+    <Version>1.0.0</Version>
+    <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
+    <SPTTarkovDirectory>C:\Games\SPT</SPTTarkovDirectory>
+    <PluginDirectory>$(SPTTarkovDirectory)\BepInEx\plugins\HighlightEnemies</PluginDirectory>
+    <CopyOutputToBepInEx>true</CopyOutputToBepInEx>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- unity/ is a Unity project (editor-only code, references UnityEditor) and legacy/ is kept
+         purely for reference. Neither should ever reach the compiler. -->
+    <Compile Remove="unity\**\*.cs" />
+    <Compile Remove="legacy\**\*.*" />
+    <None Remove="legacy\**\*.*" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Reference Include="Assembly-CSharp">
+      <HintPath>$(SPTTarkovDirectory)\EscapeFromTarkov_Data\Managed\Assembly-CSharp.dll</HintPath>
+    </Reference>
+    <Reference Include="Comfort">
+      <HintPath>$(SPTTarkovDirectory)\EscapeFromTarkov_Data\Managed\Comfort.dll</HintPath>
+    </Reference>
+    <Reference Include="BepInEx">
+      <HintPath>$(SPTTarkovDirectory)\BepInEx\core\BepInEx.dll</HintPath>
+    </Reference>
+    <Reference Include="0Harmony">
+      <HintPath>$(SPTTarkovDirectory)\BepInEx\core\0Harmony.dll</HintPath>
+    </Reference>
+    <Reference Include="spt-reflection">
+      <HintPath>$(SPTTarkovDirectory)\BepInEx\plugins\spt\spt-reflection.dll</HintPath>
+    </Reference>
+    <Reference Include="UnityEngine">
+      <HintPath>$(SPTTarkovDirectory)\EscapeFromTarkov_Data\Managed\UnityEngine.dll</HintPath>
+    </Reference>
+    <Reference Include="UnityEngine.CoreModule">
+      <HintPath>$(SPTTarkovDirectory)\EscapeFromTarkov_Data\Managed\UnityEngine.CoreModule.dll</HintPath>
+    </Reference>
+    <Reference Include="UnityEngine.InputLegacyModule">
+      <HintPath>$(SPTTarkovDirectory)\EscapeFromTarkov_Data\Managed\UnityEngine.InputLegacyModule.dll</HintPath>
+    </Reference>
+    <Reference Include="UnityEngine.PhysicsModule">
+      <HintPath>$(SPTTarkovDirectory)\EscapeFromTarkov_Data\Managed\UnityEngine.PhysicsModule.dll</HintPath>
+    </Reference>
+    <!-- EFT's IPlayer inherits from Dissonance's IDissonancePlayer, so touching IPlayer-typed
+         members (the bot enemy dictionary) needs this even though we never call into it. -->
+    <Reference Include="DissonanceVoip">
+      <HintPath>$(SPTTarkovDirectory)\EscapeFromTarkov_Data\Managed\DissonanceVoip.dll</HintPath>
+    </Reference>
+    <!-- AssetBundle.LoadFromFile lives here, not in CoreModule. -->
+    <Reference Include="UnityEngine.AssetBundleModule">
+      <HintPath>$(SPTTarkovDirectory)\EscapeFromTarkov_Data\Managed\UnityEngine.AssetBundleModule.dll</HintPath>
+    </Reference>
+  </ItemGroup>
+
+  <Target Name="CopyOutput" AfterTargets="Build" Condition="'$(CopyOutputToBepInEx)'=='true'">
+    <MakeDir Directories="$(PluginDirectory)" />
+    <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(PluginDirectory)" />
+
+    <!-- The Unity build script already copies the bundle into place, but copy it here too so a plain
+         'dotnet build' after pulling a fresh bundle is enough. Skipped silently when not yet built. -->
+    <Copy SourceFiles="unity\Build\highlightenemies.bundle"
+          DestinationFolder="$(PluginDirectory)"
+          Condition="Exists('unity\Build\highlightenemies.bundle')" />
+
+    <Warning Text="No shader bundle at unity\Build\highlightenemies.bundle -- the mod will load but stay inert until you build it in Unity (HighlightEnemies -> Build Asset Bundle)."
+             Condition="!Exists('unity\Build\highlightenemies.bundle') AND !Exists('$(PluginDirectory)\highlightenemies.bundle')" />
+  </Target>
+
+</Project>

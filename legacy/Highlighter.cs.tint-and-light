@@ -1,0 +1,493 @@
+using System;
+using System.Collections.Generic;
+using BepInEx.Logging;
+using Comfort.Common;
+using EFT;
+using EFT.CameraControl;
+using UnityEngine;
+
+namespace HighlightEnemies;
+
+public enum HighlightMode
+{
+    /// <summary>Coloured light placed behind the enemy: rim-lights their silhouette, model untouched.</summary>
+    BacklightGlow,
+
+    /// <summary>Repaints the body in the highlight colour. Very visible, but destroys the texture read.</summary>
+    FlatTint,
+
+    /// <summary>Both at once.</summary>
+    Both
+}
+
+/// <summary>
+///     Highlights enemies that are genuinely visible on screen.
+///
+///     The default technique mirrors what AmandsSense does for loot: attach a coloured <see cref="Light"/>.
+///     Positioned behind the enemy relative to the camera it acts as a rim light, so the model and its
+///     texture stay exactly as they were and only the silhouette edges pick up the colour -- the
+///     Valorant-style read, rather than repainting the character.
+///
+///     FlatTint (the earlier behaviour) is kept as an option. It uses MaterialPropertyBlocks rather than
+///     Renderer.material, because reading .material clones the material per renderer -- a real memory and
+///     perf trap when a body has 30+ renderers.
+/// </summary>
+public class EnemyHighlighter : MonoBehaviour
+{
+    private static readonly string[] CandidateProperties =
+    {
+        "_EmissionColor", "_EmissiveColor", "_Color", "_BaseColor", "_TintColor", "_MainColor", "_RimColor"
+    };
+
+    private const string MainTexProperty = "_MainTex";
+    private const string SpecColorProperty = "_SpecColor";
+
+    private ManualLogSource _log;
+
+    private readonly Dictionary<Shader, string> _propertyForShader = new();
+    private readonly Dictionary<Player, List<Renderer>> _rendererCache = new();
+    private readonly Dictionary<Player, Light> _lights = new();
+    private readonly HashSet<Renderer> _currentlyTinted = new();
+    private readonly HashSet<Renderer> _stillVisible = new();
+    private readonly List<Player> _seenThisPass = new();
+    private readonly List<Player> _toRelease = new();
+    private readonly List<Renderer> _onScreen = new();
+
+    private MaterialPropertyBlock _block;
+    private Texture2D _flatTexture;
+    private float _nextScan;
+    private float _nextCacheRefresh;
+    private float _nextDebugLog;
+    private string _lastBlocker = "-";
+
+    public void Init(ManualLogSource log)
+    {
+        _log = log;
+        _block = new MaterialPropertyBlock();
+
+        _flatTexture = new Texture2D(1, 1, TextureFormat.RGBA32, false);
+        _flatTexture.SetPixel(0, 0, Color.white);
+        _flatTexture.Apply();
+        _flatTexture.hideFlags = HideFlags.HideAndDontSave;
+    }
+
+    private void LateUpdate()
+    {
+        if (!Plugin.Enabled.Value)
+        {
+            ClearAll();
+            return;
+        }
+
+        if (Time.time < _nextScan)
+            return;
+        _nextScan = Time.time + Mathf.Max(0.02f, Plugin.ScanInterval.Value);
+
+        try
+        {
+            Scan();
+        }
+        catch (Exception ex)
+        {
+            _log.LogError($"Highlight scan failed, disabling to be safe: {ex}");
+            enabled = false;
+            ClearAll();
+        }
+    }
+
+    private void Scan()
+    {
+        var gameWorld = Singleton<GameWorld>.Instance;
+        if (gameWorld == null || gameWorld.MainPlayer == null) { ClearAll(); return; }
+
+        var camera = GetCamera();
+        if (camera == null) { ClearAll(); return; }
+
+        if (Time.time >= _nextCacheRefresh)
+        {
+            // Gear changes and despawns invalidate cached renderer lists.
+            _nextCacheRefresh = Time.time + 2f;
+            _rendererCache.Clear();
+        }
+
+        var mode = Plugin.Mode.Value;
+        var wantTint = mode == HighlightMode.FlatTint || mode == HighlightMode.Both;
+        var wantGlow = mode == HighlightMode.BacklightGlow || mode == HighlightMode.Both;
+
+        var origin = camera.transform.position;
+        var planes = GeometryUtility.CalculateFrustumPlanes(camera);
+        var maxDistSqr = Plugin.MaxDistance.Value * Plugin.MaxDistance.Value;
+        var colour = Plugin.HighlightColor.Value;
+        var tintColour = colour * Plugin.Intensity.Value;
+
+        _stillVisible.Clear();
+        _seenThisPass.Clear();
+
+        int considered = 0, inRange = 0, hadRenderers = 0, inFrustum = 0, unoccluded = 0;
+
+        var players = gameWorld.AllAlivePlayersList;
+        for (var i = 0; i < players.Count; i++)
+        {
+            var player = players[i];
+            if (player == null || player.IsYourPlayer) continue;
+            if (player.HealthController == null || !player.HealthController.IsAlive) continue;
+            considered++;
+            if ((player.Position - origin).sqrMagnitude > maxDistSqr) continue;
+            inRange++;
+
+            var renderers = GetRenderers(player);
+            if (renderers.Count > 0) hadRenderers++;
+
+            // Pass 1: which renderers are on screen, and what is their combined extent.
+            _onScreen.Clear();
+            var bounds = new Bounds();
+            var haveBounds = false;
+
+            for (var r = 0; r < renderers.Count; r++)
+            {
+                var renderer = renderers[r];
+                if (renderer == null || !renderer.enabled || !renderer.gameObject.activeInHierarchy) continue;
+                if (!GeometryUtility.TestPlanesAABB(planes, renderer.bounds)) continue;
+
+                _onScreen.Add(renderer);
+                if (!haveBounds) { bounds = renderer.bounds; haveBounds = true; }
+                else bounds.Encapsulate(renderer.bounds);
+            }
+
+            if (!haveBounds) continue;
+            inFrustum++;
+
+            // Pass 2: one occlusion test for the whole player rather than one per renderer -- with 30+
+            // renderers each that was over a thousand linecasts a second for no extra accuracy.
+            if (Plugin.RequireLineOfSight.Value && IsOccluded(origin, bounds, player, gameWorld.MainPlayer)) continue;
+            unoccluded++;
+
+            var anyVisible = _onScreen.Count > 0;
+            if (wantTint)
+            {
+                for (var r = 0; r < _onScreen.Count; r++)
+                {
+                    Tint(_onScreen[r], tintColour);
+                    _stillVisible.Add(_onScreen[r]);
+                }
+            }
+
+            if (anyVisible && wantGlow && haveBounds)
+            {
+                PlaceLight(player, bounds, origin, colour);
+                _seenThisPass.Add(player);
+            }
+        }
+
+        if (Plugin.DebugLogging.Value && Time.time >= _nextDebugLog)
+        {
+            _nextDebugLog = Time.time + 1f;
+            var enabledLights = 0;
+            Light sample = null;
+            foreach (var kvp in _lights)
+                if (kvp.Value != null && kvp.Value.enabled) { enabledLights++; sample ??= kvp.Value; }
+
+            var detail = sample != null
+                ? $" | sample light pos={sample.transform.position} intensity={sample.intensity} range={sample.range:F1} colour={sample.color}"
+                : " | no light object";
+
+            _log.LogInfo($"[dbg] alive={considered} inRange={inRange} withRenderers={hadRenderers} " +
+                         $"inFrustum={inFrustum} unoccluded={unoccluded} glowing={_seenThisPass.Count} " +
+                         $"lightObjects={_lights.Count} lightsEnabled={enabledLights} blocker={_lastBlocker}{detail}");
+            _lastBlocker = "-";
+        }
+
+        if (wantTint)
+            RestoreStaleTints();
+        else if (_currentlyTinted.Count > 0)
+            RestoreAllTints();
+
+        ReleaseUnseenLights();
+    }
+
+    // ------------------------------------------------------------------ glow
+
+    /// <summary>
+    ///     Puts the light on the far side of the enemy from the camera so it grazes their silhouette,
+    ///     which is what produces an edge glow rather than just flood-lighting them from the front.
+    /// </summary>
+    private void PlaceLight(Player player, Bounds bounds, Vector3 cameraPos, Color colour)
+    {
+        if (!_lights.TryGetValue(player, out var light) || light == null)
+        {
+            if (_lights.Count >= Plugin.MaxGlowingEnemies.Value)
+                return;
+
+            var go = new GameObject("HighlightEnemies_Glow") { hideFlags = HideFlags.HideAndDontSave };
+            light = go.AddComponent<Light>();
+            light.type = LightType.Point;
+            // Per-enemy shadow casting would be very expensive and would darken the scene oddly.
+            light.shadows = LightShadows.None;
+            light.renderMode = LightRenderMode.ForcePixel;
+            _lights[player] = light;
+        }
+
+        // Toward the camera, not away from it. A point light behind the enemy lights only the far side --
+        // the surfaces we can see stay dark, which is why the first version looked like nothing was happening.
+        var centre = bounds.center;
+        var toCamera = (cameraPos - centre).normalized;
+        light.transform.position = centre + toCamera * Plugin.GlowBackOffset.Value;
+
+        light.color = colour;
+        light.intensity = Plugin.GlowIntensity.Value;
+        light.range = Mathf.Max(bounds.size.magnitude, 0.5f) + Plugin.GlowRange.Value;
+        light.enabled = true;
+    }
+
+    private void ReleaseUnseenLights()
+    {
+        if (_lights.Count == 0) return;
+
+        _toRelease.Clear();
+        foreach (var kvp in _lights)
+        {
+            var player = kvp.Key;
+            var light = kvp.Value;
+
+            var stale = player == null
+                        || light == null
+                        || player.HealthController == null
+                        || !player.HealthController.IsAlive;
+
+            if (stale) { _toRelease.Add(player); continue; }
+
+            if (!_seenThisPass.Contains(player))
+                light.enabled = false;
+        }
+
+        for (var i = 0; i < _toRelease.Count; i++)
+        {
+            if (_lights.TryGetValue(_toRelease[i], out var light) && light != null)
+                Destroy(light.gameObject);
+            _lights.Remove(_toRelease[i]);
+        }
+    }
+
+    // ------------------------------------------------------------------ tint
+
+    private static bool ShouldSkip(Material material)
+    {
+        var shader = material.shader;
+        if (shader != null && shader.name == "shadow")
+            return true;
+
+        // Unity's Transparent queue starts at 3000; skips glasses/visors without hardcoding names.
+        return Plugin.SkipTransparentParts.Value && material.renderQueue >= 3000;
+    }
+
+    private void Tint(Renderer renderer, Color colour)
+    {
+        var material = renderer.sharedMaterial;
+        if (material == null) return;
+        if (ShouldSkip(material)) return;
+
+        var property = ResolveProperty(material);
+        if (property == null) return;
+
+        renderer.GetPropertyBlock(_block);
+
+        if (Plugin.FlatColor.Value && material.HasProperty(MainTexProperty))
+            _block.SetTexture(MainTexProperty, _flatTexture);
+
+        _block.SetColor(property, colour);
+
+        if (material.HasProperty(SpecColorProperty))
+            _block.SetColor(SpecColorProperty, colour);
+
+        renderer.SetPropertyBlock(_block);
+        _currentlyTinted.Add(renderer);
+    }
+
+    private void RestoreStaleTints()
+    {
+        if (_currentlyTinted.Count == 0) return;
+
+        var stale = new List<Renderer>();
+        foreach (var renderer in _currentlyTinted)
+            if (!_stillVisible.Contains(renderer))
+                stale.Add(renderer);
+
+        for (var i = 0; i < stale.Count; i++)
+            Restore(stale[i]);
+    }
+
+    private void RestoreAllTints()
+    {
+        if (_currentlyTinted.Count == 0) return;
+
+        var all = new List<Renderer>(_currentlyTinted);
+        for (var i = 0; i < all.Count; i++)
+            Restore(all[i]);
+        _currentlyTinted.Clear();
+    }
+
+    private void Restore(Renderer renderer)
+    {
+        _currentlyTinted.Remove(renderer);
+        if (renderer == null) return;
+
+        var material = renderer.sharedMaterial;
+        if (material == null) return;
+        if (ShouldSkip(material)) return;
+
+        var property = ResolveProperty(material);
+        if (property == null) return;
+
+        // Restore the shader's own values rather than clearing the block, so we don't wipe property
+        // blocks the game itself may be using on these renderers.
+        renderer.GetPropertyBlock(_block);
+        _block.SetColor(property, material.GetColor(property));
+
+        if (material.HasProperty(MainTexProperty))
+        {
+            var original = material.GetTexture(MainTexProperty);
+            if (original != null)
+                _block.SetTexture(MainTexProperty, original);
+        }
+
+        if (material.HasProperty(SpecColorProperty))
+            _block.SetColor(SpecColorProperty, material.GetColor(SpecColorProperty));
+
+        renderer.SetPropertyBlock(_block);
+    }
+
+    private string ResolveProperty(Material material)
+    {
+        var shader = material.shader;
+        if (shader == null) return null;
+
+        if (_propertyForShader.TryGetValue(shader, out var known))
+            return known;
+
+        string found = null;
+        for (var i = 0; i < CandidateProperties.Length; i++)
+        {
+            if (material.HasProperty(CandidateProperties[i]))
+            {
+                found = CandidateProperties[i];
+                break;
+            }
+        }
+
+        _propertyForShader[shader] = found;
+        _log.LogInfo(found != null
+            ? $"Shader '{shader.name}' -> tinting via {found}"
+            : $"Shader '{shader.name}' has no usable colour property, skipping (expected for 'shadow').");
+
+        return found;
+    }
+
+    // ------------------------------------------------------------------ shared
+
+    private static Camera GetCamera()
+    {
+        try
+        {
+            var managed = CameraManager.Instance;
+            if (managed != null && managed.Camera != null)
+                return managed.Camera;
+        }
+        catch
+        {
+            // Not available outside a raid.
+        }
+        return Camera.main;
+    }
+
+    /// <summary>
+    ///     True only if WORLD geometry blocks the view.
+    ///
+    ///     The naive version of this (linecast to bounds.center) reported every enemy as occluded, because
+    ///     bounds.center sits inside the body: the first thing the ray hits is the enemy's own collider.
+    ///     So hits belonging to the target itself are ignored, and a couple of points are sampled so an
+    ///     enemy whose chest is behind cover but whose head is exposed still counts as visible.
+    /// </summary>
+    private bool IsOccluded(Vector3 from, Bounds bounds, Player target, Player self)
+    {
+        var centre = bounds.center;
+        var head = new Vector3(centre.x, bounds.max.y - bounds.size.y * 0.1f, centre.z);
+
+        return IsPointBlocked(from, centre, target, self) && IsPointBlocked(from, head, target, self);
+    }
+
+    private bool IsPointBlocked(Vector3 from, Vector3 to, Player target, Player self)
+    {
+        if (!Physics.Linecast(from, to, out var hit, GameWorld.LootMaskObstruction, QueryTriggerInteraction.Ignore))
+            return false;
+
+        var collider = hit.collider;
+        if (collider == null)
+            return false;
+
+        if (Plugin.DebugLogging.Value)
+        {
+            var t = collider.transform;
+            _lastBlocker = $"{collider.name} (layer={LayerMask.LayerToName(collider.gameObject.layer)}, " +
+                           $"root={(t != null && t.root != null ? t.root.name : "?")}, dist={hit.distance:F1})";
+        }
+
+        // Neither the target's own body nor OUR body counts as blocking geometry. In 3rd person the camera
+        // sits behind the local player, so rays to an enemy routinely pass through our own character.
+        if (BelongsTo(collider, target)) return false;
+        if (BelongsTo(collider, self)) return false;
+
+        return true;
+    }
+
+    private static bool BelongsTo(Collider collider, Player player)
+    {
+        if (player == null || player.gameObject == null || collider == null) return false;
+
+        var playerRoot = player.gameObject.transform.root;
+        if (playerRoot != null && collider.transform.root == playerRoot) return true;
+
+        // EFT registers player colliders separately, so a root comparison alone can miss; fall back to
+        // walking up for the Player component.
+        return collider.GetComponentInParent<Player>() == player;
+    }
+
+    private List<Renderer> GetRenderers(Player player)
+    {
+        if (_rendererCache.TryGetValue(player, out var cached))
+            return cached;
+
+        var list = new List<Renderer>();
+        try
+        {
+            var body = player.PlayerBody;
+            if (body != null)
+                body.GetRenderersNonAlloc(list);
+        }
+        catch (Exception ex)
+        {
+            _log.LogWarning($"Could not collect renderers for a player: {ex.Message}");
+        }
+
+        _rendererCache[player] = list;
+        return list;
+    }
+
+    public void ClearAll()
+    {
+        RestoreAllTints();
+
+        foreach (var kvp in _lights)
+            if (kvp.Value != null)
+                Destroy(kvp.Value.gameObject);
+        _lights.Clear();
+
+        _rendererCache.Clear();
+    }
+
+    private void OnDestroy()
+    {
+        ClearAll();
+        if (_flatTexture != null)
+            Destroy(_flatTexture);
+    }
+}

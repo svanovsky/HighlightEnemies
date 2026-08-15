@@ -1,0 +1,300 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Text;
+using BepInEx;
+using BepInEx.Configuration;
+using Comfort.Common;
+using EFT;
+using UnityEngine;
+
+namespace HighlightEnemies;
+
+/// <summary>
+///     Tints enemies red while they are genuinely visible on screen (no wallhack: an enemy must be
+///     inside the camera frustum and not occluded by world geometry).
+///
+///     Also keeps a probe key that dumps the full shader property/keyword list for the nearest enemy,
+///     which is what to reach for if a shader can't be tinted.
+/// </summary>
+[BepInPlugin("com.stanjun.highlightenemies", "HighlightEnemies", "1.0.0")]
+public class Plugin : BaseUnityPlugin
+{
+    internal static ConfigEntry<bool> Enabled;
+    internal static ConfigEntry<bool> DebugLogging;
+    internal static ConfigEntry<HighlightMode> Mode;
+    internal static ConfigEntry<float> GlowIntensity;
+    internal static ConfigEntry<float> GlowRange;
+    internal static ConfigEntry<float> GlowBackOffset;
+    internal static ConfigEntry<int> MaxGlowingEnemies;
+    internal static ConfigEntry<Color> HighlightColor;
+    internal static ConfigEntry<float> Intensity;
+    internal static ConfigEntry<bool> FlatColor;
+    internal static ConfigEntry<bool> SkipTransparentParts;
+    internal static ConfigEntry<float> MaxDistance;
+    internal static ConfigEntry<float> ScanInterval;
+    internal static ConfigEntry<bool> RequireLineOfSight;
+    private ConfigEntry<KeyboardShortcut> _probeKey;
+
+    private EnemyHighlighter _highlighter;
+
+    private void Awake()
+    {
+        Enabled = Config.Bind("General", "Enabled", true,
+            "Master switch for the enemy highlight.");
+
+        Mode = Config.Bind("Appearance", "Mode", HighlightMode.BacklightGlow,
+            "BacklightGlow = a coloured light behind the enemy rim-lights their outline. Model and texture " +
+            "stay untouched (the Valorant look). " +
+            "FlatTint = repaints the body in the highlight colour. Louder, but you lose the texture. " +
+            "Both = both at once.");
+
+        GlowIntensity = Config.Bind("Glow", "Glow intensity", 6f,
+            new ConfigDescription("Brightness of the backlight. Raise until the edge reads clearly; too high floods the surroundings.",
+                new AcceptableValueRange<float>(0.1f, 20f)));
+
+        GlowRange = Config.Bind("Glow", "Glow range padding (m)", 1.5f,
+            new ConfigDescription("Added to the enemy's own size to get the light radius. Larger spills more onto nearby walls.",
+                new AcceptableValueRange<float>(0.1f, 10f)));
+
+        GlowBackOffset = Config.Bind("Glow", "Light offset toward camera (m)", 0.9f,
+            new ConfigDescription(
+                "Where the light sits relative to the enemy, along the line to your camera. " +
+                "POSITIVE = in front of them (toward you) -- lights the surfaces you can actually see. This is " +
+                "what makes them visibly glow. " +
+                "NEGATIVE = behind them. A point light behind an object only lights its far side, so this " +
+                "looks like almost nothing.",
+                new AcceptableValueRange<float>(-3f, 3f)));
+
+        MaxGlowingEnemies = Config.Bind("Glow", "Max glowing enemies", 8,
+            new ConfigDescription("Safety cap on simultaneous real-time lights.",
+                new AcceptableValueRange<int>(1, 32)));
+
+        HighlightColor = Config.Bind("Appearance", "Highlight colour", Color.red,
+            "Colour applied to visible enemies.");
+
+        Intensity = Config.Bind("Appearance", "Intensity", 2.5f,
+            new ConfigDescription(
+                "Brightness multiplier on the colour. Above 1 pushes it into HDR/glow territory on shaders that support emission.",
+                new AcceptableValueRange<float>(0.1f, 8f)));
+
+        FlatColor = Config.Bind("Appearance", "Flat colour (override texture)", true,
+            "ON  = replaces the enemy's texture with a solid block of the highlight colour. Very visible. " +
+            "OFF = only tints the existing texture, which on EFT's character shader multiplies against dark " +
+            "camo and comes out looking dim.");
+
+        SkipTransparentParts = Config.Bind("Appearance", "Skip transparent parts", true,
+            "Leaves glasses, visors and other transparent materials untouched. With this off they become " +
+            "solid coloured blobs over the face.");
+
+        MaxDistance = Config.Bind("General", "Max distance", 300f,
+            new ConfigDescription("Enemies further away than this are ignored.",
+                new AcceptableValueRange<float>(10f, 1000f)));
+
+        ScanInterval = Config.Bind("Performance", "Scan interval (seconds)", 0.1f,
+            new ConfigDescription(
+                "How often visibility is recalculated. 0.1 = ten times a second, which is smooth and cheap. Lower is more responsive but costs more CPU.",
+                new AcceptableValueRange<float>(0.02f, 1f)));
+
+        RequireLineOfSight = Config.Bind("General", "Require line of sight", true,
+            "ON  = only highlights enemies you can genuinely see (Valorant-style).\n" +
+            "OFF = highlights them through walls too.");
+
+        DebugLogging = Config.Bind("Debug", "Debug logging", false,
+            "Logs, once per second, how many enemies pass each stage of the visibility pipeline and what " +
+            "the glow lights are doing. Turn on if the highlight isn't appearing.");
+
+        _probeKey = Config.Bind("Debug", "Shader probe key", new KeyboardShortcut(KeyCode.F9),
+            "Writes shader-probe.txt listing every shader property and keyword on the nearest enemy. " +
+            "Use this if enemies don't visibly change colour.");
+
+        Logger.LogInfo("HighlightEnemies loaded.");
+    }
+
+    private void Update()
+    {
+        EnsureHighlighter();
+
+        if (_probeKey.Value.IsDown())
+        {
+            try { DumpNearestEnemy(); }
+            catch (Exception ex) { Logger.LogError($"Probe failed: {ex}"); }
+        }
+    }
+
+    private void EnsureHighlighter()
+    {
+        if (_highlighter != null) return;
+
+        var gameWorld = Singleton<GameWorld>.Instance;
+        if (gameWorld == null || gameWorld.MainPlayer == null) return;
+
+        _highlighter = gameWorld.gameObject.AddComponent<EnemyHighlighter>();
+        _highlighter.Init(Logger);
+        Logger.LogInfo("Enemy highlighter attached for this raid.");
+    }
+
+    // ------------------------------------------------------------------ probe
+
+    private void DumpNearestEnemy()
+    {
+        var gameWorld = Singleton<GameWorld>.Instance;
+        if (gameWorld == null || gameWorld.MainPlayer == null)
+        {
+            Logger.LogWarning("Not in a raid.");
+            return;
+        }
+
+        var me = gameWorld.MainPlayer;
+        var candidates = gameWorld.AllAlivePlayersList
+            .Where(p => p != null && !p.IsYourPlayer && p.HealthController != null && p.HealthController.IsAlive)
+            .OrderBy(p => Vector3.Distance(p.Position, me.Position))
+            .ToList();
+
+        if (candidates.Count == 0)
+        {
+            Logger.LogWarning("No living enemies found nearby.");
+            return;
+        }
+
+        var target = candidates[0];
+        var report = new StringBuilder();
+        report.AppendLine("=== HighlightEnemies shader probe ===");
+        report.AppendLine($"time            : {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
+        report.AppendLine($"alive enemies   : {candidates.Count}");
+        report.AppendLine($"nearest         : {Describe(target)}  ({Vector3.Distance(target.Position, me.Position):F1} m)");
+        report.AppendLine();
+
+        var renderers = new List<Renderer>();
+        try
+        {
+            target.PlayerBody?.GetRenderersNonAlloc(renderers);
+        }
+        catch (Exception ex)
+        {
+            report.AppendLine($"GetRenderersNonAlloc failed: {ex.Message}");
+        }
+        report.AppendLine($"renderers found : {renderers.Count}");
+        report.AppendLine();
+
+        var byShader = new Dictionary<string, ShaderInfo>();
+        foreach (var renderer in renderers)
+        {
+            if (renderer == null) continue;
+            var mats = renderer.sharedMaterials;   // NOT .materials -- that would clone every material
+            if (mats == null) continue;
+
+            foreach (var mat in mats)
+            {
+                if (mat == null || mat.shader == null) continue;
+                var key = mat.shader.name;
+                if (!byShader.TryGetValue(key, out var info))
+                {
+                    info = new ShaderInfo { Shader = mat.shader, ExampleMaterial = mat.name };
+                    byShader[key] = info;
+                }
+                info.Count++;
+            }
+        }
+
+        report.AppendLine($"distinct shaders: {byShader.Count}");
+        report.AppendLine();
+
+        foreach (var kvp in byShader.OrderByDescending(k => k.Value.Count))
+        {
+            report.AppendLine("--------------------------------------------------------------");
+            report.AppendLine($"SHADER   : {kvp.Key}");
+            report.AppendLine($"used by  : {kvp.Value.Count} material slot(s), e.g. \"{kvp.Value.ExampleMaterial}\"");
+            AppendProperties(report, kvp.Value.Shader);
+            AppendKeywords(report, kvp.Value.Shader);
+            report.AppendLine();
+        }
+
+        WriteReport(report.ToString());
+    }
+
+    private static void AppendProperties(StringBuilder report, Shader shader)
+    {
+        try
+        {
+            var count = shader.GetPropertyCount();
+            report.AppendLine($"properties ({count}):");
+
+            var notable = new List<string>();
+            for (var i = 0; i < count; i++)
+            {
+                var name = shader.GetPropertyName(i);
+                var type = shader.GetPropertyType(i);
+                var lower = name.ToLowerInvariant();
+                var isNotable = lower.Contains("color") || lower.Contains("emis") || lower.Contains("rim") ||
+                                lower.Contains("outline") || lower.Contains("glow") || lower.Contains("fresnel") ||
+                                lower.Contains("tint") || lower.Contains("highlight");
+                var line = $"      [{type}] {name}";
+                if (isNotable) notable.Add(line); else report.AppendLine(line);
+            }
+
+            if (notable.Count > 0)
+            {
+                report.AppendLine("  >>> NOTABLE (candidate highlight hooks):");
+                foreach (var line in notable) report.AppendLine("  *" + line);
+            }
+        }
+        catch (Exception ex)
+        {
+            report.AppendLine($"  (property enumeration failed: {ex.Message})");
+        }
+    }
+
+    private static void AppendKeywords(StringBuilder report, Shader shader)
+    {
+        try
+        {
+            var names = shader.keywordSpace.keywordNames;
+            report.AppendLine($"keywords ({names.Length}):");
+            foreach (var k in names)
+            {
+                var lower = k.ToLowerInvariant();
+                var isNotable = lower.Contains("outline") || lower.Contains("emis") || lower.Contains("rim") ||
+                                lower.Contains("glow") || lower.Contains("highlight");
+                report.AppendLine($"    {(isNotable ? "*" : " ")} {k}");
+            }
+        }
+        catch (Exception ex)
+        {
+            report.AppendLine($"  (keyword enumeration failed: {ex.Message})");
+        }
+    }
+
+    private static string Describe(Player p)
+    {
+        var kind = p.IsAI ? "AI" : "player";
+        var nickname = "?";
+        try { nickname = p.Profile?.Info?.Nickname ?? "?"; } catch { }
+        return $"{nickname} [{kind}, side={p.Side}]";
+    }
+
+    private void WriteReport(string text)
+    {
+        Logger.LogInfo(text);
+        try
+        {
+            var dir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location) ?? ".";
+            var path = Path.Combine(dir, "shader-probe.txt");
+            File.WriteAllText(path, text);
+            Logger.LogInfo($"Probe report written to: {path}");
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError($"Could not write probe file: {ex.Message}");
+        }
+    }
+
+    private class ShaderInfo
+    {
+        public Shader Shader;
+        public string ExampleMaterial;
+        public int Count;
+    }
+}
